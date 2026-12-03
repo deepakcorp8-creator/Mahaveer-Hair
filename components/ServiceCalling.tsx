@@ -528,20 +528,6 @@ const ServiceCalling: React.FC = () => {
                         >
                             <Filter className="w-4 h-4" />
                             <span className="hidden sm:inline">Filters</span>
-                            {viewMode === 'DUE' && (
-                                <div>
-                                    <label htmlFor="calling-history-filter" className="block text-[9px] font-black uppercase tracking-wide text-slate-400 mb-1 ml-1">Client Call History</label>
-                                    <select id="calling-history-filter" value={callHistoryFilter} onChange={e => setCallHistoryFilter(e.target.value)} className={selectCls}>
-                                        <option value="ALL">All Clients</option>
-                                        <option value="CALLED">Called</option>
-                                        <option value="NOT_CALLED">Not called</option>
-                                    </select>
-                                </div>
-                            )}
-                            <div>
-                                <label htmlFor="calling-next-date-filter" className="block text-[9px] font-black uppercase tracking-wide text-slate-400 mb-1 ml-1">Next Call Date</label>
-                                <input id="calling-next-date-filter" type="date" value={nextCallDateFilter} onChange={e => setNextCallDateFilter(e.target.value)} className={selectCls} />
-                            </div>
                             {activeFilterCount > 0 && (
                                 <span className="w-4 h-4 rounded-full bg-white text-emerald-600 text-[10px] flex items-center justify-center">{activeFilterCount}</span>
                             )}
@@ -611,6 +597,20 @@ const ServiceCalling: React.FC = () => {
                             <div>
                                 <label className="block text-[9px] font-black uppercase tracking-wide text-slate-400 mb-1 ml-1">Service To</label>
                                 <input type="date" value={endDate} onChange={e => setEndDateManual(e.target.value)} className={selectCls} />
+                            </div>
+                            {viewMode === 'DUE' && (
+                                <div>
+                                    <label htmlFor="calling-history-filter" className="block text-[10px] font-black uppercase tracking-wide text-slate-700 mb-1 ml-1">Client Call History</label>
+                                    <select id="calling-history-filter" value={callHistoryFilter} onChange={e => setCallHistoryFilter(e.target.value)} className={selectCls}>
+                                        <option value="ALL">All Clients</option>
+                                        <option value="CALLED">Called</option>
+                                        <option value="NOT_CALLED">Not called</option>
+                                    </select>
+                                </div>
+                            )}
+                            <div>
+                                <label htmlFor="calling-next-date-filter" className="block text-[10px] font-black uppercase tracking-wide text-slate-700 mb-1 ml-1">Next Call Date</label>
+                                <input id="calling-next-date-filter" type="date" value={nextCallDateFilter} onChange={e => setNextCallDateFilter(e.target.value)} className={selectCls} />
                             </div>
                             {activeFilterCount > 0 && (
                                 <button onClick={resetFilters} className="col-span-2 md:col-span-1 self-end flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-black text-red-600 bg-red-50 hover:bg-red-100 transition-all">
