@@ -332,9 +332,19 @@ function doPost(e) {
   if (action == 'updatePaymentFollowUp') {
       const dbSheet = getSheet(ss, "DATA BASE");
       const collectionSheet = getSheet(ss, "PAYMENT COLLECTION");
+      const lock = LockService.getScriptLock();
       try {
+          lock.waitLock(10000);
           const rowId = parseInt(data.id.split('_')[1]);
           if (rowId > 0) {
+              const paid = Number(data.paidAmount || 0);
+              if (paid > 0) {
+                  const values = dbSheet.getRange(rowId, 10, 1, 7).getValues()[0];
+                  const pending = Number(String(values[1]).trim().toUpperCase() === 'PENDING' ? values[0] : values[6]) || 0;
+                  if (paid > pending || Math.abs(pending - paid - Number(data.pendingAmount)) >= 0.005) {
+                      return response({error: 'The pending balance changed. Refresh the list before recording this payment.'});
+                  }
+              }
               var screenshotUrl = data.existingScreenshotUrl || "";
               if (data.screenshotBase64 && data.screenshotBase64.indexOf('data:image') === 0) {
                   var splitData = data.screenshotBase64.split('base64,');
@@ -356,9 +366,12 @@ function doPost(e) {
               collectionSheet.getRange(collectionSheet.getLastRow(), 2).setNumberFormat("dd/mm/yyyy");
               if (data.nextCallDate) collectionSheet.getRange(collectionSheet.getLastRow(), 10).setNumberFormat("dd/mm/yyyy");
               
+              SpreadsheetApp.flush();
               return response({status: "success", screenshotUrl: screenshotUrl});
           }
+          return response({error: 'Invalid payment entry.'});
       } catch(e) { return response({error: e.message}); }
+      finally { if (lock.hasLock()) lock.releaseLock(); }
   }
 
   // --- SERVICE CALLS (Feedback calling after service) ---
@@ -824,7 +837,18 @@ function getPaymentHistory(ss) {
     if (!sheet || sheet.getLastRow() <= 1) return response([]);
     // Fetch data including Col G (Paid Amount)
     const data = sheet.getRange(2, 1, sheet.getLastRow() - 1, 12).getValues();
-    return response(data.map((row, index) => ({
+    const seen = new Set();
+    return response(data.map((row, index) => ({ row, index })).reverse().filter(({ row }) => {
+      if (!(Number(row[6]) > 0)) return false;
+      if (!/^row_\d+$/.test(String(row[0])) || !fromSheetDate(row[1]) || row[5] === '') return true;
+      // Keep payments recorded at different times, including equal installments.
+      const loggedAt = row[1] instanceof Date ? row[1].getTime() : String(row[10] || '').trim();
+      if (!loggedAt) return true;
+      const key = JSON.stringify([row[0], fromSheetDate(row[1]), loggedAt, String(row[3]), Number(row[5]), Number(row[6]), row[7], row[8], row[11]]);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    }).map(({ row, index }) => ({
       id: row[0] || ('hist_' + index), 
       date: fromSheetDate(row[1]), 
       clientName: row[2], 
@@ -833,7 +857,7 @@ function getPaymentHistory(ss) {
       paidAmount: Number(row[6] || 0),
       remark: row[8],
       paymentMethod: row[11] || 'Received'
-    })).reverse().filter(p => p.paidAmount > 0));
+    })));
 }
 
 function getServiceCalls(ss) {
@@ -841,9 +865,12 @@ function getServiceCalls(ss) {
     if (!sheet || sheet.getLastRow() <= 1) return response([]);
     // Read 10 columns: TIMESTAMP | SERVICE DATE | NAME | CONTACT | ADDRESS | SERVICE TYPE | CALL STATUS | REMARK | ENTRY ID | NEXT CALL DATE
     const data = sheet.getRange(2, 1, sheet.getLastRow() - 1, 10).getValues();
+    const timeZone = ss.getSpreadsheetTimeZone();
     return response(data.map((row, index) => ({
       id: 'sc_' + (index + 2),
-      timestamp: fromSheetDate(row[0]),
+      timestamp: row[0] instanceof Date
+        ? Utilities.formatDate(row[0], timeZone, 'dd/MM/yyyy HH:mm')
+        : fromSheetDate(row[0]),
       serviceDate: fromSheetDate(row[1]),
       clientName: row[2],
       contact: row[3],

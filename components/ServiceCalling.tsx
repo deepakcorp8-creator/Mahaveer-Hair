@@ -67,6 +67,25 @@ const prettyDate = (iso: string) => {
     return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
 };
 
+const clientKey = (clientName: string, phone: string, fallback: string) => {
+    const name = String(clientName || '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const contact = String(phone || '').replace(/\D/g, '').replace(/^(?:91|0)(?=\d{10}$)/, '');
+    return contact && name ? JSON.stringify([name, contact]) : fallback;
+};
+
+const entryClientKey = (entry: Entry) => clientKey(entry.clientName, entry.contactNo, `entry:${entry.id}`);
+const callClientKey = (call: ServiceCall) =>
+    clientKey(call.clientName, call.contact, call.entryId ? `entry:${call.entryId}` : `call:${call.id}`);
+
+const callDateKey = (timestamp = '') => {
+    const sheetDate = timestamp.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?=\s|$)/);
+    if (sheetDate) {
+        const [, day, month, year] = sheetDate;
+        return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
+    }
+    return timestamp.match(/^\d{4}-\d{2}-\d{2}/)?.[0] ?? '';
+};
+
 const ServiceCalling: React.FC = () => {
     const [entries, setEntries] = useState<Entry[]>([]);
     const [serviceCalls, setServiceCalls] = useState<ServiceCall[]>([]);
@@ -75,6 +94,23 @@ const ServiceCalling: React.FC = () => {
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
     const [viewMode, setViewMode] = useState<'DUE' | 'DONE'>('DUE');
+    const [expandedCallId, setExpandedCallId] = useState<string | null>(null);
+    const [expandedServiceId, setExpandedServiceId] = useState<string | null>(null);
+
+    const servicesByClient = useMemo(() => {
+        const history = new Map<string, Entry[]>();
+        for (const entry of entries) {
+            if (entry.workStatus !== 'DONE') continue;
+            const key = entryClientKey(entry);
+            const services = history.get(key);
+            if (services) services.push(entry);
+            else history.set(key, [entry]);
+        }
+        for (const services of history.values()) {
+            services.sort((a, b) => b.date.localeCompare(a.date));
+        }
+        return history;
+    }, [entries]);
 
     // Filters
     const [searchTerm, setSearchTerm] = useState('');
@@ -83,9 +119,11 @@ const ServiceCalling: React.FC = () => {
     const [serviceTypeFilter, setServiceTypeFilter] = useState('ALL');
     const [technicianFilter, setTechnicianFilter] = useState('ALL');
     const [statusFilter, setStatusFilter] = useState('ALL'); // for DONE view (call status)
+    const [callHistoryFilter, setCallHistoryFilter] = useState('ALL');
+    const [nextCallDateFilter, setNextCallDateFilter] = useState('');
     const [startDate, setStartDate] = useState('');
     const [endDate, setEndDate] = useState('');
-    const [sortBy, setSortBy] = useState<'OLDEST' | 'NEWEST'>('OLDEST');
+    const [sortBy, setSortBy] = useState<'OLDEST' | 'NEWEST'>('NEWEST');
 
     // Month / Year quick filter (drives the date range).
     const nowYear = new Date().getFullYear();
@@ -140,7 +178,7 @@ const ServiceCalling: React.FC = () => {
     // Any change that reshuffles the list resets it back to the first page.
     useEffect(() => {
         setVisibleCount(PAGE_SIZE);
-    }, [viewMode, searchTerm, branchFilter, serviceTypeFilter, technicianFilter, statusFilter, startDate, endDate, sortBy]);
+    }, [viewMode, searchTerm, branchFilter, serviceTypeFilter, technicianFilter, statusFilter, callHistoryFilter, nextCallDateFilter, startDate, endDate, sortBy]);
 
     useEffect(() => {
         loadData();
@@ -208,6 +246,20 @@ const ServiceCalling: React.FC = () => {
         return true;
     };
 
+    const callsByClient = useMemo(() => {
+        const history = new Map<string, ServiceCall[]>();
+        for (const call of serviceCalls) {
+            const key = callClientKey(call);
+            const calls = history.get(key);
+            if (calls) calls.push(call);
+            else history.set(key, [call]);
+        }
+        for (const calls of history.values()) {
+            calls.sort((a, b) => callDateKey(b.timestamp).localeCompare(callDateKey(a.timestamp)));
+        }
+        return history;
+    }, [serviceCalls]);
+
     const filteredDue = useMemo(() => {
         const term = searchTerm.trim().toLowerCase();
         let list = dueEntries.filter(e => {
@@ -219,6 +271,12 @@ const ServiceCalling: React.FC = () => {
             if (serviceTypeFilter !== 'ALL' && e.serviceType !== serviceTypeFilter) return false;
             if (technicianFilter !== 'ALL' && e.technician !== technicianFilter) return false;
             if (!inDateRange(e.date)) return false;
+            if (callHistoryFilter !== 'ALL' || nextCallDateFilter) {
+                const calls = callsByClient.get(entryClientKey(e));
+                if (callHistoryFilter === 'CALLED' && !calls?.length) return false;
+                if (callHistoryFilter === 'NOT_CALLED' && calls?.length) return false;
+                if (nextCallDateFilter && !calls?.some(call => call.nextCallDate === nextCallDateFilter)) return false;
+            }
             return true;
         });
         list = list.sort((a, b) => {
@@ -227,7 +285,7 @@ const ServiceCalling: React.FC = () => {
             return sortBy === 'OLDEST' ? da - db : db - da;
         });
         return list;
-    }, [dueEntries, searchTerm, branchFilter, serviceTypeFilter, technicianFilter, startDate, endDate, sortBy]);
+    }, [dueEntries, searchTerm, branchFilter, serviceTypeFilter, technicianFilter, startDate, endDate, sortBy, callsByClient, callHistoryFilter, nextCallDateFilter]);
 
     const filteredDone = useMemo(() => {
         const term = searchTerm.trim().toLowerCase();
@@ -238,10 +296,11 @@ const ServiceCalling: React.FC = () => {
             }
             if (serviceTypeFilter !== 'ALL' && c.serviceType !== serviceTypeFilter) return false;
             if (statusFilter !== 'ALL' && c.callStatus !== statusFilter) return false;
+            if (nextCallDateFilter && c.nextCallDate !== nextCallDateFilter) return false;
             if (!inDateRange(c.serviceDate)) return false;
             return true;
         });
-    }, [serviceCalls, searchTerm, serviceTypeFilter, statusFilter, startDate, endDate]);
+    }, [serviceCalls, searchTerm, serviceTypeFilter, statusFilter, startDate, endDate, nextCallDateFilter]);
 
     // Follow-ups scheduled for the future (next call date set and not passed).
     // Follow-ups scheduled for the future — counted over the currently filtered Called list.
@@ -254,11 +313,13 @@ const ServiceCalling: React.FC = () => {
         setSearchTerm(''); setBranchFilter('ALL'); setServiceTypeFilter('ALL');
         setTechnicianFilter('ALL'); setStatusFilter('ALL'); setStartDate(''); setEndDate('');
         setSelectedYear('ALL'); setSelectedMonth('ALL');
+        setCallHistoryFilter('ALL'); setNextCallDateFilter('');
     };
 
     const activeFilterCount = [
         branchFilter !== 'ALL', serviceTypeFilter !== 'ALL', technicianFilter !== 'ALL',
         statusFilter !== 'ALL', !!startDate, !!endDate,
+        viewMode === 'DUE' && callHistoryFilter !== 'ALL', !!nextCallDateFilter,
     ].filter(Boolean).length;
 
     const openModal = (entry: Entry) => {
@@ -325,13 +386,13 @@ const ServiceCalling: React.FC = () => {
         }
     };
 
-    const ageBadge = (age: number | null) => {
+    const ageBadge = (age: number | null, serviceDate: string) => {
         if (age === null) return null;
         let cls = 'bg-emerald-100 text-emerald-700 ring-emerald-200';
         if (age >= 45) cls = 'bg-red-100 text-red-700 ring-red-200';
         else if (age >= 30) cls = 'bg-amber-100 text-amber-700 ring-amber-200';
         return (
-            <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black ring-1 ${cls}`}>
+            <span title={`Latest service date: ${prettyDate(serviceDate)}`} className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black ring-1 ${cls}`}>
                 <Clock className="w-3 h-3" /> {age}d ago
             </span>
         );
@@ -467,6 +528,20 @@ const ServiceCalling: React.FC = () => {
                         >
                             <Filter className="w-4 h-4" />
                             <span className="hidden sm:inline">Filters</span>
+                            {viewMode === 'DUE' && (
+                                <div>
+                                    <label htmlFor="calling-history-filter" className="block text-[9px] font-black uppercase tracking-wide text-slate-400 mb-1 ml-1">Client Call History</label>
+                                    <select id="calling-history-filter" value={callHistoryFilter} onChange={e => setCallHistoryFilter(e.target.value)} className={selectCls}>
+                                        <option value="ALL">All Clients</option>
+                                        <option value="CALLED">Called</option>
+                                        <option value="NOT_CALLED">Not called</option>
+                                    </select>
+                                </div>
+                            )}
+                            <div>
+                                <label htmlFor="calling-next-date-filter" className="block text-[9px] font-black uppercase tracking-wide text-slate-400 mb-1 ml-1">Next Call Date</label>
+                                <input id="calling-next-date-filter" type="date" value={nextCallDateFilter} onChange={e => setNextCallDateFilter(e.target.value)} className={selectCls} />
+                            </div>
                             {activeFilterCount > 0 && (
                                 <span className="w-4 h-4 rounded-full bg-white text-emerald-600 text-[10px] flex items-center justify-center">{activeFilterCount}</span>
                             )}
@@ -523,8 +598,8 @@ const ServiceCalling: React.FC = () => {
                             {viewMode === 'DUE' && (
                                 <div className="relative">
                                     <select value={sortBy} onChange={e => setSortBy(e.target.value as any)} className={selectCls}>
-                                        <option value="OLDEST">Oldest first</option>
                                         <option value="NEWEST">Newest first</option>
+                                        <option value="OLDEST">Oldest first</option>
                                     </select>
                                     <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400" />
                                 </div>
@@ -570,96 +645,132 @@ const ServiceCalling: React.FC = () => {
                     ) : (
                         <div className="grid grid-cols-1 gap-4">
                             {filteredDue.slice(0, visibleCount).map((entry, idx) => {
-                                const age = daysSince(entry.date);
+                                const key = entryClientKey(entry);
+                                const serviceHistory = servicesByClient.get(key) ?? [];
+                                const clientCalls = callsByClient.get(key);
+                                const lastCall = clientCalls?.[0];
+                                const scheduledCall = clientCalls?.find(call =>
+                                    nextCallDateFilter ? call.nextCallDate === nextCallDateFilter : call.nextCallDate
+                                );
+                                const latestServiceDate = serviceHistory[0]?.date || entry.date;
+                                const age = daysSince(latestServiceDate);
+                                const expanded = expandedServiceId === entry.id;
+                                const toggleHistory = () => setExpandedServiceId(current => current === entry.id ? null : entry.id);
                                 return (
-                                    <div key={entry.id} className={`sc-rise relative bg-white rounded-2xl p-3.5 md:p-4 pl-4 md:pl-5 border border-slate-200/70 shadow-[0_2px_8px_-2px_rgba(15,23,42,0.08)] hover:shadow-[0_10px_28px_-10px_rgba(16,185,129,0.28)] hover:border-emerald-200 hover:-translate-y-0.5 transition-all duration-200 flex flex-col md:flex-row md:items-center gap-3 md:gap-4 group overflow-hidden`} style={{ animationDelay: `${(idx % 12) * 40}ms` }}>
+                                    <div key={entry.id} className="sc-rise relative bg-white rounded-2xl p-3.5 md:p-4 pl-4 md:pl-5 border border-slate-200/70 shadow-[0_2px_8px_-2px_rgba(15,23,42,0.08)] hover:shadow-[0_10px_28px_-10px_rgba(16,185,129,0.28)] hover:border-emerald-200 hover:-translate-y-0.5 transition-all duration-200 group overflow-hidden" style={{ animationDelay: `${(idx % 12) * 40}ms` }}>
                                         <span className={`absolute left-0 top-0 bottom-0 w-1.5 rounded-r-full bg-gradient-to-b from-emerald-300 to-teal-500`} />
-
-                                        <div className="flex items-center gap-3 w-full md:w-[25%] shrink-0">
-                                            <div className="w-11 h-11 rounded-xl flex items-center justify-center text-lg font-black shrink-0 ring-1 shadow-inner bg-gradient-to-br from-emerald-50 to-teal-100 text-emerald-700 ring-emerald-200">
-                                                {getInitial(entry.clientName)}
-                                            </div>
-                                            <div className="overflow-hidden flex-1">
-                                                <div className="flex items-center gap-2">
-                                                    <h4 className="font-black text-slate-800 text-sm truncate leading-tight tracking-tight">{entry.clientName || 'Unknown'}</h4>
-                                                    {ageBadge(age)}
+                                        <div
+                                            className="flex flex-col md:flex-row md:items-center gap-3 md:gap-4 cursor-pointer"
+                                            onClick={event => {
+                                                if (!(event.target instanceof Element) || event.target.closest('button, a')) return;
+                                                toggleHistory();
+                                            }}
+                                        >
+                                            <div className="flex items-center gap-3 w-full md:w-[25%] shrink-0">
+                                                <div className="w-11 h-11 rounded-xl flex items-center justify-center text-lg font-black shrink-0 ring-1 shadow-inner bg-gradient-to-br from-emerald-50 to-teal-100 text-emerald-700 ring-emerald-200">
+                                                    {getInitial(entry.clientName)}
                                                 </div>
-                                                <div className={`inline-flex items-center gap-1.5 mt-1 rounded-full p-0.5 pr-2.5 border transition-colors ${copiedId === String(entry.id)
-                                                    ? 'bg-emerald-50 border-emerald-200'
-                                                    : 'bg-slate-50 border-slate-200/80 hover:border-emerald-200 hover:bg-emerald-50/40'
-                                                    }`}>
-                                                    <a
-                                                        href={`tel:${entry.contactNo}`}
-                                                        title="Call"
-                                                        onClick={(e) => e.stopPropagation()}
-                                                        className="w-6 h-6 rounded-full bg-gradient-to-br from-emerald-400 to-emerald-600 text-white flex items-center justify-center shadow-sm shadow-emerald-300/60 ring-1 ring-white/40 hover:from-emerald-500 hover:to-emerald-700 hover:scale-105 active:scale-95 transition-all shrink-0"
-                                                    >
-                                                        <PhoneCall className="w-3 h-3" />
-                                                    </a>
-                                                    <button
-                                                        onClick={() => copyContact(entry.id, entry.contactNo)}
-                                                        className={`text-[11px] font-bold select-none tracking-wider tabular-nums ${copiedId === String(entry.id) ? 'text-emerald-700' : 'text-slate-600'}`}
-                                                    >
-                                                        {copiedId === String(entry.id) ? 'Copied!' : (entry.contactNo || '—')}
-                                                    </button>
-                                                </div>
-                                            </div>
-                                        </div>
-
-                                        <div className="flex-1 w-full grid grid-cols-2 md:grid-cols-4 gap-2.5 md:gap-2 items-center border-t md:border-t-0 border-dashed border-slate-100 pt-3 md:pt-0">
-                                            <div className="text-xs">
-                                                <p className="md:hidden text-[8px] font-black uppercase tracking-widest text-slate-400 mb-1">Service</p>
-                                                <div className="flex items-center gap-1.5 font-bold text-slate-600">
-                                                    <Scissors className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                                                    <span className="truncate">{entry.serviceType}</span>
-                                                </div>
-                                            </div>
-                                            <div className="text-xs">
-                                                <p className="md:hidden text-[8px] font-black uppercase tracking-widest text-slate-400 mb-1">Date</p>
-                                                <div className="flex items-center gap-1.5 font-bold text-slate-600">
-                                                    <CalendarCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                                                    <span className="tabular-nums">{prettyDate(entry.date)}</span>
-                                                </div>
-                                            </div>
-                                            <div className="text-xs">
-                                                <p className="md:hidden text-[8px] font-black uppercase tracking-widest text-slate-400 mb-1">Technician</p>
-                                                <div className="flex items-center gap-1.5 font-bold text-slate-600">
-                                                    <User className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                                                    <span className="truncate">{entry.technician || '—'}</span>
-                                                </div>
-                                            </div>
-                                            <div className="text-xs relative group/tooltip">
-                                                <p className="md:hidden text-[8px] font-black uppercase tracking-widest text-slate-400 mb-1">Branch</p>
-                                                <div className="flex items-center gap-1.5 font-bold text-slate-600">
-                                                    <MapPin className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                                                    <span className="truncate">{entry.branch || '—'}</span>
-                                                </div>
-                                                {entry.address && (
-                                                    <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-1 hidden md:group-hover/tooltip:block z-[60] w-40 p-1.5 bg-slate-800 text-white text-[10px] rounded shadow-lg">
-                                                        {entry.address}
+                                                <div className="overflow-hidden flex-1">
+                                                    <div className="flex items-center gap-2">
+                                                        <button
+                                                            type="button"
+                                                            aria-expanded={expanded}
+                                                            onClick={toggleHistory}
+                                                            className="inline-flex min-w-0 items-center gap-1 font-black text-slate-800 text-sm leading-tight tracking-tight hover:text-emerald-700 hover:underline"
+                                                        >
+                                                            <span className="truncate">{entry.clientName || 'Unknown'}</span>
+                                                            <ChevronDown aria-hidden="true" className={`w-3.5 h-3.5 shrink-0 ${expanded ? 'rotate-180' : ''}`} />
+                                                        </button>
+                                                        {ageBadge(age, latestServiceDate)}
                                                     </div>
-                                                )}
+                                                    <div className={`inline-flex items-center gap-1.5 mt-1 rounded-full p-0.5 pr-2.5 border transition-colors ${copiedId === String(entry.id)
+                                                        ? 'bg-emerald-50 border-emerald-200'
+                                                        : 'bg-slate-50 border-slate-200/80 hover:border-emerald-200 hover:bg-emerald-50/40'
+                                                        }`}>
+                                                        <a
+                                                            href={`tel:${entry.contactNo}`}
+                                                            title="Call"
+                                                            onClick={(e) => e.stopPropagation()}
+                                                            className="w-6 h-6 rounded-full bg-gradient-to-br from-emerald-400 to-emerald-600 text-white flex items-center justify-center shadow-sm shadow-emerald-300/60 ring-1 ring-white/40 hover:from-emerald-500 hover:to-emerald-700 hover:scale-105 active:scale-95 transition-all shrink-0"
+                                                        >
+                                                            <PhoneCall className="w-3 h-3" />
+                                                        </a>
+                                                        <button
+                                                            onClick={() => copyContact(entry.id, entry.contactNo)}
+                                                            className={`text-[11px] font-bold select-none tracking-wider tabular-nums ${copiedId === String(entry.id) ? 'text-emerald-700' : 'text-slate-600'}`}
+                                                        >
+                                                            {copiedId === String(entry.id) ? 'Copied!' : (entry.contactNo || '—')}
+                                                        </button>
+                                                    </div>
+                                                    <div className="mt-1 flex items-center gap-1 text-[11px] font-semibold text-slate-600">
+                                                        <History aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                                                        <span>Last called {lastCall?.timestamp || (lastCall ? '· Date unavailable' : '· No calls logged')}</span>
+                                                    </div>
+                                                    {scheduledCall?.nextCallDate && (
+                                                        <div className="mt-1 flex items-center gap-1 text-[11px] font-semibold text-indigo-600">
+                                                            <CalendarClock aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+                                                            <span>Next call {prettyDate(scheduledCall.nextCallDate)}</span>
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            </div>
+
+                                            <div className="flex-1 w-full grid grid-cols-2 md:grid-cols-4 gap-2.5 md:gap-2 items-center border-t md:border-t-0 border-dashed border-slate-100 pt-3 md:pt-0">
+                                                <div className="text-xs">
+                                                    <p className="md:hidden text-[8px] font-black uppercase tracking-widest text-slate-400 mb-1">Service</p>
+                                                    <div className="flex items-center gap-1.5 font-bold text-slate-600">
+                                                        <Scissors className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                                        <span className="truncate">{entry.serviceType}</span>
+                                                    </div>
+                                                </div>
+                                                <div className="text-xs">
+                                                    <p className="md:hidden text-[8px] font-black uppercase tracking-widest text-slate-400 mb-1">Date</p>
+                                                    <div className="flex items-center gap-1.5 font-bold text-slate-600">
+                                                        <CalendarCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                                        <span className="tabular-nums">{prettyDate(entry.date)}</span>
+                                                    </div>
+                                                </div>
+                                                <div className="text-xs">
+                                                    <p className="md:hidden text-[8px] font-black uppercase tracking-widest text-slate-400 mb-1">Technician</p>
+                                                    <div className="flex items-center gap-1.5 font-bold text-slate-600">
+                                                        <User className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                                        <span className="truncate">{entry.technician || '—'}</span>
+                                                    </div>
+                                                </div>
+                                                <div className="text-xs relative group/tooltip">
+                                                    <p className="md:hidden text-[8px] font-black uppercase tracking-widest text-slate-400 mb-1">Branch</p>
+                                                    <div className="flex items-center gap-1.5 font-bold text-slate-600">
+                                                        <MapPin className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                                        <span className="truncate">{entry.branch || '—'}</span>
+                                                    </div>
+                                                    {entry.address && (
+                                                        <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-1 hidden md:group-hover/tooltip:block z-[60] w-40 p-1.5 bg-slate-800 text-white text-[10px] rounded shadow-lg">
+                                                            {entry.address}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            </div>
+
+                                            <div className="flex items-center gap-2 w-full md:w-auto justify-end border-t md:border-t-0 border-slate-100 pt-3 md:pt-0 shrink-0">
+                                                <a
+                                                    href={`https://wa.me/91${String(entry.contactNo || '').replace(/\D/g, '').slice(-10)}`}
+                                                    target="_blank" rel="noopener noreferrer"
+                                                    className="flex items-center justify-center gap-1.5 flex-1 md:flex-none px-3 py-2 md:p-2.5 rounded-xl bg-green-50 text-green-600 border border-green-100 hover:bg-green-100 hover:border-green-200 active:scale-95 transition-all"
+                                                    title="WhatsApp"
+                                                >
+                                                    <MessageCircle className="w-4 h-4" />
+                                                    <span className="md:hidden text-xs font-black">WhatsApp</span>
+                                                </a>
+                                                <button
+                                                    onClick={() => openModal(entry)}
+                                                    className="flex items-center justify-center gap-1.5 flex-1 md:flex-none px-4 py-2 md:py-2.5 rounded-xl bg-gradient-to-br from-emerald-400 to-teal-600 text-white font-black text-xs hover:from-emerald-500 hover:to-teal-700 active:scale-95 transition-all shadow-sm shadow-emerald-200 ring-1 ring-white/30"
+                                                >
+                                                    <MessageSquare className="w-4 h-4 md:hidden" />
+                                                    Feedback
+                                                </button>
                                             </div>
                                         </div>
-
-                                        <div className="flex items-center gap-2 w-full md:w-auto justify-end border-t md:border-t-0 border-slate-100 pt-3 md:pt-0 shrink-0">
-                                            <a
-                                                href={`https://wa.me/91${String(entry.contactNo || '').replace(/\D/g, '').slice(-10)}`}
-                                                target="_blank" rel="noopener noreferrer"
-                                                className="flex items-center justify-center gap-1.5 flex-1 md:flex-none px-3 py-2 md:p-2.5 rounded-xl bg-green-50 text-green-600 border border-green-100 hover:bg-green-100 hover:border-green-200 active:scale-95 transition-all"
-                                                title="WhatsApp"
-                                            >
-                                                <MessageCircle className="w-4 h-4" />
-                                                <span className="md:hidden text-xs font-black">WhatsApp</span>
-                                            </a>
-                                            <button
-                                                onClick={() => openModal(entry)}
-                                                className="flex items-center justify-center gap-1.5 flex-1 md:flex-none px-4 py-2 md:py-2.5 rounded-xl bg-gradient-to-br from-emerald-400 to-teal-600 text-white font-black text-xs hover:from-emerald-500 hover:to-teal-700 active:scale-95 transition-all shadow-sm shadow-emerald-200 ring-1 ring-white/30"
-                                            >
-                                                <MessageSquare className="w-4 h-4 md:hidden" />
-                                                Feedback
-                                            </button>
-                                        </div>
+                                        {expanded && <ServiceHistory entries={serviceHistory} />}
                                     </div>
                                 );
                             })}
@@ -694,16 +805,28 @@ const ServiceCalling: React.FC = () => {
                                     </div>
                                     <div className="min-w-0 flex-1">
                                         <div className="flex items-center gap-2 flex-wrap">
-                                            <h3 className="font-black text-slate-800 text-sm truncate">{call.clientName}</h3>
+                                            <button
+                                                type="button"
+                                                aria-expanded={expandedCallId === call.id}
+                                                onClick={() => setExpandedCallId(current => current === call.id ? null : call.id)}
+                                                className="inline-flex items-center gap-1 text-left font-black text-slate-800 text-sm hover:text-emerald-700 hover:underline"
+                                            >
+                                                {call.clientName}
+                                                <ChevronDown aria-hidden="true" className={`w-3.5 h-3.5 shrink-0 ${expandedCallId === call.id ? 'rotate-180' : ''}`} />
+                                            </button>
                                             <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ring-1 ${STATUS_STYLES[call.callStatus] || 'bg-slate-100 text-slate-600 ring-slate-200'}`}>{call.callStatus || '—'}</span>
                                         </div>
                                         <div className="flex items-center gap-3 flex-wrap text-[11px] text-slate-500 font-semibold mt-1">
                                             <span className="flex items-center gap-1"><Phone className="w-3 h-3" />{call.contact || '—'}</span>
                                             <span className="flex items-center gap-1"><Scissors className="w-3 h-3" />{call.serviceType || '—'}</span>
                                             <span className="flex items-center gap-1"><CalendarCheck className="w-3 h-3" />Svc {prettyDate(call.serviceDate)}</span>
+                                            <span className="flex items-center gap-1 text-emerald-700"><Clock className="w-3 h-3" />Called {call.timestamp || 'Date unavailable'}</span>
                                             {call.nextCallDate && <span className="flex items-center gap-1 text-indigo-600"><CalendarClock className="w-3 h-3" />Next {prettyDate(call.nextCallDate)}</span>}
                                         </div>
                                         {call.remark && <p className="mt-1.5 text-xs text-slate-600 bg-slate-50 rounded-lg px-2.5 py-1.5">{call.remark}</p>}
+                                        {expandedCallId === call.id && (
+                                            <CallHistory calls={callsByClient.get(callClientKey(call)) ?? [call]} />
+                                        )}
                                     </div>
                                     <a href={`tel:${call.contact}`} className="p-2 rounded-lg text-emerald-600 hover:bg-emerald-50 shrink-0" title="Call again">
                                         <Phone className="w-4 h-4" />
@@ -829,6 +952,50 @@ const ServiceCalling: React.FC = () => {
         </div>
     );
 };
+
+const ServiceHistory: React.FC<{ entries: Entry[] }> = ({ entries }) => (
+    <div className="mt-3 border-t border-slate-100 pt-3">
+        <h3 className="text-xs font-black text-slate-700">Service history ({entries.length})</h3>
+        {entries.length === 0 ? (
+            <p className="mt-2 text-xs text-slate-600">No completed services recorded.</p>
+        ) : (
+            <ul className="mt-2 space-y-2">
+                {entries.map(entry => (
+                    <li key={entry.id} className="rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                            <span className="font-bold text-slate-800">{entry.date ? prettyDate(entry.date) : 'Date unavailable'}</span>
+                            <span className="font-semibold">{entry.serviceType}</span>
+                            {entry.technician && <span>{entry.technician}</span>}
+                            {entry.branch && <span>{entry.branch}</span>}
+                        </div>
+                    </li>
+                ))}
+            </ul>
+        )}
+    </div>
+);
+
+const CallHistory: React.FC<{ calls: ServiceCall[] }> = ({ calls }) => (
+    <div className="mt-3 border-t border-slate-100 pt-3">
+        <h3 className="text-xs font-black text-slate-700">Call history ({calls.length})</h3>
+        <ul className="mt-2 space-y-2">
+            {calls.map(call => (
+                <li key={call.id} className="rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <span className="font-bold text-slate-800">{call.timestamp || 'Call date unavailable'}</span>
+                        <span className="font-semibold">{call.callStatus || 'No outcome recorded'}</span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1">
+                        {call.serviceDate && <span>Service {prettyDate(call.serviceDate)}</span>}
+                        {call.serviceType && <span>{call.serviceType}</span>}
+                        {call.nextCallDate && <span>Next call {prettyDate(call.nextCallDate)}</span>}
+                    </div>
+                    {call.remark && <p className="mt-1 whitespace-pre-wrap break-words">{call.remark}</p>}
+                </li>
+            ))}
+        </ul>
+    </div>
+);
 
 const InfoChip: React.FC<{ icon: React.ReactNode; label: string }> = ({ icon, label }) => (
     <span className="flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-50 text-slate-600 font-bold truncate">

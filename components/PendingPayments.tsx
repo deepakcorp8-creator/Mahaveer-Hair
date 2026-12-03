@@ -91,6 +91,7 @@ const PendingPayments: React.FC = () => {
     const [remark, setRemark] = useState('');
     const [screenshotBase64, setScreenshotBase64] = useState<string | null>(null);
     const [submitting, setSubmitting] = useState(false);
+    const paymentInProgress = useRef(false);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const [sessionCollected, setSessionCollected] = useState(0);
 
@@ -101,7 +102,7 @@ const PendingPayments: React.FC = () => {
         return api.subscribe(async (key) => {
             if (key !== 'entries' || viewMode !== 'PENDING') return;
             try {
-                const allEntries = await api.getEntries();
+                const allEntries = await api.getEntries(false, true);
                 setEntries(allEntries.filter(e => {
                     const due = e.paymentMethod === 'PENDING' ? (e.amount || 0) : (e.pendingAmount || 0);
                     return due > 0;
@@ -115,7 +116,7 @@ const PendingPayments: React.FC = () => {
         setErrorMsg(null);
         try {
             if (viewMode === 'PENDING') {
-                const allEntries = await api.getEntries();
+                const allEntries = await api.getEntries(false, true);
                 const pending = allEntries.filter(e => {
                     const due = e.paymentMethod === 'PENDING' ? (e.amount || 0) : (e.pendingAmount || 0);
                     return due > 0;
@@ -242,7 +243,8 @@ const PendingPayments: React.FC = () => {
 
     const handleUpdate = async (e: React.FormEvent, isPayment: boolean) => {
         e.preventDefault();
-        if (!selectedEntry) return;
+        if (!selectedEntry || paymentInProgress.current) return;
+        paymentInProgress.current = true;
         setSubmitting(true);
         try {
             const currentPending = selectedEntry.paymentMethod === 'PENDING' ? (selectedEntry.amount || 0) : (selectedEntry.pendingAmount || 0);
@@ -250,17 +252,22 @@ const PendingPayments: React.FC = () => {
             let newPending = currentPending;
             if (paid > 0) {
                 newPending = Math.max(0, currentPending - paid);
-                setSessionCollected(prev => prev + paid);
             }
             await api.updatePaymentFollowUp({
                 id: selectedEntry.id, clientName: selectedEntry.clientName, contactNo: selectedEntry.contactNo, address: selectedEntry.address,
                 paymentMethod: paid > 0 ? paymentMethod : selectedEntry.paymentMethod, paidAmount: paid, pendingAmount: newPending,
                 nextCallDate: nextCallDate, remark: remark, screenshotBase64: screenshotBase64 || undefined, existingScreenshotUrl: selectedEntry.paymentScreenshotUrl
             });
+            if (paid > 0) setSessionCollected(prev => prev + paid);
             await loadData();
             setIsModalOpen(false);
             setSelectedEntry(null);
-        } catch (err) { alert("Failed to update."); } finally { setSubmitting(false); }
+        } catch (err) {
+            alert(err instanceof Error ? err.message : 'Failed to update.');
+        } finally {
+            paymentInProgress.current = false;
+            setSubmitting(false);
+        }
     };
 
     return (

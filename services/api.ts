@@ -139,10 +139,10 @@ const cacheAge = (key: string) => Date.now() - (DATA_CACHE.lastFetch[key] || 0);
 const canServeFromCache = (key: string, value: any) => !!value && cacheAge(key) < MAX_SERVE_STALE;
 
 // --- SECURITY & BRANCH HELPER ---
-const getCurrentUserBranch = (): string | null => {
+const getCurrentUserBranch = (strict = false): string | null => {
   try {
     const saved = localStorage.getItem('mahaveer_user');
-    if (!saved) return null;
+    if (!saved) return strict ? '' : null;
     const user: User = JSON.parse(saved);
 
     // Admin sees everything (return null to signify no filter)
@@ -150,13 +150,14 @@ const getCurrentUserBranch = (): string | null => {
 
     // Normalize Department to Branch Code
     const dept = (user.department || '').toUpperCase();
+    if (strict && dept.includes('MOWA')) return 'RPR-MOWA';
     if (dept.includes('JDP') || dept.includes('JAGDALPUR')) return 'JDP';
     if (dept.includes('RPR') || dept.includes('RAIPUR')) return 'RPR';
 
     // Default fallback if strictly defined, or return the raw dept
-    return 'RPR';
+    return strict ? '' : 'RPR';
   } catch (e) {
-    return null;
+    return strict ? '' : null;
   }
 };
 
@@ -295,7 +296,7 @@ export const api = {
     return true;
   },
 
-  getEntries: async (forceRefresh = false) => {
+  getEntries: async (forceRefresh = false, strictBranch = false) => {
     let allEntries: Entry[] = [];
 
     const fetchEntries = () => fetchOnce('entries', async () => {
@@ -327,8 +328,9 @@ export const api = {
     let combinedEntries = [...uniqueLocal, ...allEntries];
 
     // --- SECURITY: BRANCH FILTER ---
-    const userBranch = getCurrentUserBranch();
-    if (userBranch) {
+    const userBranch = getCurrentUserBranch(strictBranch);
+    if (userBranch !== null) {
+      if (!userBranch) return [];
       combinedEntries = combinedEntries.filter(e => e.branch === userBranch);
     }
 
@@ -357,6 +359,7 @@ export const api = {
       try {
         const res = await callScriptPost({ action: 'updatePaymentFollowUp', ...formatted });
         const data = await res.json();
+        if (!res.ok || data.error) throw new Error(data.error || 'Failed to update payment.');
 
         if (DATA_CACHE.entries) {
           const entry = DATA_CACHE.entries.find(e => e.id === payload.id);
@@ -386,7 +389,13 @@ export const api = {
 
         // Filter for Paid Amount > 0 as per requirement
         if (Array.isArray(data)) {
-          return data.filter((p: any) => Number(p.paidAmount) > 0).map((p: any) => ({
+          const branch = getCurrentUserBranch(true);
+          const branchEntryIds = branch === null ? null : new Set(
+            branch ? (await api.getEntries(forceRefresh, true)).map(entry => entry.id) : []
+          );
+          return data.filter((p: any) =>
+            Number(p.paidAmount) > 0 && (branchEntryIds === null || branchEntryIds.has(p.id))
+          ).map((p: any) => ({
             ...p,
             date: normalizeToISO(p.date)
           }));
